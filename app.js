@@ -471,9 +471,42 @@ function runMonteCarloPlayoff(S, remainingSchedule, N = 20000) {
   return result;
 }
 
-function ppStatusInfo(prob, inPlayoffs) {
-  if (prob >= 1 - 1 / 20000) return { key: "clinched",  label: "Qualificato ✓", cls: "pp-clinched" };
-  if (prob <= 1 / 20000)     return { key: "eliminated", label: "Eliminato",     cls: "pp-eliminated" };
+// Verifica matematica (non probabilistica) di qualificazione/eliminazione.
+// I pareggi in vittorie si risolvono sui PF, che non sono prevedibili:
+// quindi si conta come "sicuro" solo un vantaggio strettamente superiore.
+function computeClinchStatus(S, remainingSchedule) {
+  const rids = Object.keys(S.teams).map(Number);
+  const nDiv = Object.keys(S.divisions).length;
+  const spots = nDiv + 3;
+  const left = {};
+  for (const r of rids) left[r] = 0;
+  for (const wk of remainingSchedule) for (const [a, b] of wk) { left[a]++; left[b]++; }
+  const minW = {}, maxW = {}, divOf = {};
+  for (const r of rids) {
+    const t = S.teams[r];
+    minW[r] = t.w; maxW[r] = t.w + left[r]; divOf[r] = String(t.division || "0");
+  }
+
+  const res = {};
+  for (const r of rids) {
+    const others = rids.filter((o) => o !== r);
+    const divMates = others.filter((o) => divOf[o] === divOf[r]);
+    // Primo posto di division sicuro: nessun compagno di division può raggiungerlo
+    const clinchedDiv = divMates.every((o) => maxW[o] < minW[r]);
+    // Top-4 assoluto sicuro → almeno wild card (il proprio capolista è sopra, restano ≤2 non-capolista)
+    const canReach = others.filter((o) => maxW[o] >= minW[r]).length;
+    const clinched = clinchedDiv || canReach <= 3;
+    // Eliminazione: un compagno di division è sicuramente sopra e almeno `spots` squadre lo sono
+    const surelyAbove = others.filter((o) => minW[o] > maxW[r]);
+    const eliminated = surelyAbove.some((o) => divOf[o] === divOf[r]) && surelyAbove.length >= spots;
+    res[r] = { clinched, clinchedDiv, eliminated };
+  }
+  return res;
+}
+
+function ppStatusInfo(prob, inPlayoffs, clinch) {
+  if (clinch && clinch.clinched)   return { key: "clinched",  label: "Qualificato ✓", cls: "pp-clinched" };
+  if (clinch && clinch.eliminated) return { key: "eliminated", label: "Eliminato",     cls: "pp-eliminated" };
   if (inPlayoffs)            return { key: "hunt",       label: "In corsa",      cls: "pp-hunt" };
   return                            { key: "bubble",     label: "In bilico",     cls: "pp-bubble" };
 }
@@ -501,7 +534,7 @@ function ppRowHtml(S, seedings, simResult) {
     }
 
     const mc = simResult[+rid] || { prob: 0, seeds: {} };
-    const status = ppStatusInfo(mc.prob, inPlayoffs);
+    const status = ppStatusInfo(mc.prob, inPlayoffs, mc.clinch);
     const probPct = Math.round(mc.prob * 100);
     const probLabel = probPct === 0 && status.cls !== "pp-eliminated" ? "< 1%" : probPct + "%";
     const barWidth = probPct === 0 && status.cls !== "pp-eliminated" ? 0.4 : probPct;
@@ -553,9 +586,17 @@ async function loadPlayoffProbabilities(S, seedings) {
 
     // Chi non è attualmente primo assoluto deve difendere la propria posizione
     // contro tutta la concorrenza: sconto del 30% sulle probabilità
+    // (non si applica a chi è già matematicamente qualificato o eliminato)
+    const clinch = computeClinchStatus(S, remaining);
     const firstRid = +seedings[0].rid;
     for (const rid of Object.keys(simResult).map(Number)) {
+      const c = clinch[rid];
+      simResult[rid].clinch = c;
+      if (c && c.clinched) { simResult[rid].prob = 1; continue; }
+      if (c && c.eliminated) { simResult[rid].prob = 0; continue; }
       if (rid !== firstRid) simResult[rid].prob *= 0.70;
+      // Né sicuro né eliminato: la percentuale non deve sembrare 100% o 0%
+      simResult[rid].prob = Math.min(0.99, Math.max(0.001, simResult[rid].prob));
     }
     ppRows.innerHTML = ppRowHtml(S, seedings, simResult);
   } catch (e) {
